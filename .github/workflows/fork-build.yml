@@ -95,7 +95,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          # Compile Apple Silicon on the available Intel pool; native smoke is
+          # a separate gate so a capacity cancellation never wastes a build.
+          - runner: macos-15-intel
             target: aarch64-apple-darwin
             rg_asset: aarch64-apple-darwin
             rg_dir: arm64-darwin
@@ -130,7 +132,7 @@ jobs:
         with:
           ref: ${{ needs.sync.outputs.sha }}
           persist-credentials: false
-      - name: Build locked release (native runner)
+      - name: Build locked release
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -141,6 +143,11 @@ jobs:
             export CC=gcc-13 CXX=g++-13
             "$CC" --version
             "$CXX" --version
+          fi
+          if [[ "$TARGET" == aarch64-apple-darwin ]]; then
+            # Xcode's macOS SDK and clang support the ARM64 Apple target on Intel.
+            export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+            echo "Cross compiling $TARGET on $(uname -m)"
           fi
           rustup update stable --no-self-update
           rustup target add --toolchain stable "$TARGET"
@@ -197,11 +204,17 @@ jobs:
             7z a -tzip "dist/$stage.zip" "$stage" > /dev/null
           else
             chmod +x "$stage/$exe" "$stage/vendor/ripgrep/$RG_DIR/$rg"
+            if [[ "$TARGET" == aarch64-apple-darwin ]]; then
+              # This is an ad-hoc signature, not developer-ID notarization.
+              codesign --force --sign - "$stage/$exe"
+              codesign --verify --strict "$stage/$exe"
+            fi
             tar -czf "dist/$stage.tar.gz" "$stage"
           fi
           echo "ARCHIVE=dist/$stage.$EXT" >> "$GITHUB_ENV"
           echo "PACKAGE=$stage" >> "$GITHUB_ENV"
       - name: Smoke test the extracted archive
+        if: matrix.target != 'aarch64-apple-darwin'
         shell: bash
         env:
           RG_DIR: ${{ matrix.rg_dir }}
@@ -224,6 +237,24 @@ jobs:
           "./$root/vendor/ripgrep/$RG_DIR/$rg" --version
           printf 'cometix-smoke-test\n' > smoke.txt
           "./$root/vendor/ripgrep/$RG_DIR/$rg" -F cometix-smoke-test smoke.txt
+      - name: Validate cross-built Apple Silicon archive
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir unpacked
+          tar -xzf "$ARCHIVE" -C unpacked
+          root="unpacked/$PACKAGE"
+          [[ $(cat "$root/SOURCE-COMMIT") == "$SOURCE_SHA" ]]
+          test -f "$root/LICENSE"
+          file "$root/cometix" "$root/vendor/ripgrep/arm64-darwin/rg"
+          [[ $(lipo -archs "$root/cometix") == arm64 ]]
+          [[ $(lipo -archs "$root/vendor/ripgrep/arm64-darwin/rg") == arm64 ]]
+          codesign --verify --strict "$root/cometix"
+          otool -L "$root/cometix"
+          echo "Cross-compiled and architecture-checked; native smoke is a separate required job."
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
@@ -231,8 +262,38 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  release:
+  arm-smoke:
+    # This job is deliberately independent of compilation. A cancelled ARM
+    # runner can be retried without rebuilding or replacing any archive.
     needs: [sync, build]
+    if: needs.sync.outputs.build == 'true'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aarch64-apple-darwin
+          path: dist
+      - name: Run Apple Silicon archive on native ARM64
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ $(uname -m) == arm64 ]]
+          prefix="cometix-${SOURCE_SHA:0:12}-aarch64-apple-darwin"
+          mkdir unpacked
+          tar -xzf "dist/$prefix.tar.gz" -C unpacked
+          root="unpacked/$prefix"
+          [[ $(cat "$root/SOURCE-COMMIT") == "$SOURCE_SHA" ]]
+          test -f "$root/LICENSE"
+          "./$root/cometix" --version
+          "./$root/vendor/ripgrep/arm64-darwin/rg" --version
+          printf 'cometix-smoke-test\n' > smoke.txt
+          "./$root/vendor/ripgrep/arm64-darwin/rg" -F cometix-smoke-test smoke.txt
+
+  release:
+    needs: [sync, build, arm-smoke]
     if: needs.sync.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -268,7 +329,7 @@ jobs:
           # A release is only made visible when all five archives plus the
           # checksum manifest have been uploaded. Interrupted uploads remain draft.
           if [[ "$state" == absent ]]; then
-            printf 'Unofficial rolling build of CometixCode.\n\nSource commit: %s\n\nSource: https://github.com/%s/tree/%s\n\nLinux GNU builds target Ubuntu 24.04 runners (glibc-based, not a universal static binary); macOS packages are not notarized. These snapshots are not official upstream releases. Each archive includes pinned ripgrep and license notices.\n' "$SOURCE_SHA" "$GITHUB_REPOSITORY" "$SOURCE_SHA" > notes.txt
+            printf 'Unofficial rolling build of CometixCode.\n\nSource commit: %s\n\nSource: https://github.com/%s/tree/%s\n\nLinux GNU builds target Ubuntu 24.04 runners (glibc-based, not a universal static binary); macOS Apple Silicon is cross-compiled on Intel, then smoke-tested on native ARM64; macOS packages are not notarized. These snapshots are not official upstream releases. Each archive includes pinned ripgrep and license notices.\n' "$SOURCE_SHA" "$GITHUB_REPOSITORY" "$SOURCE_SHA" > notes.txt
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --draft \
               --title "CometixCode snapshot ${SOURCE_SHA:0:12}" --notes-file notes.txt
           fi
