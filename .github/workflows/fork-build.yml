@@ -1,0 +1,278 @@
+# Fork-only rolling releases, distinct from upstream's official releases.
+# Use the existing GitHub token; build jobs have read-only permissions.
+name: Sync upstream and publish binaries
+
+on:
+  schedule:
+    - cron: '17 1 * * *' # 09:17 China Standard Time
+  workflow_dispatch:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cometix-fork-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RIPGREP_VERSION: '15.2.0'
+
+jobs:
+  sync:
+    if: github.repository == 'Lparksi/CometixCode' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: Synchronize without discarding fork commits
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/Haleclipse/CometixCode.git refs/heads/master
+          upstream=$(git rev-parse FETCH_HEAD)
+          if ! git merge-base --is-ancestor "$upstream" HEAD; then
+            base=$(git merge-base HEAD "$upstream")
+            # Never import changed CI definitions automatically. Review such
+            # changes separately before resuming the rolling build.
+            if ! git diff --quiet "$base" "$upstream" -- .github/; then
+              echo "::error::Upstream .github files changed; manual review required."
+              exit 1
+            fi
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                -c core.hooksPath=/dev/null merge --no-edit --no-ff "$upstream"
+            # Non-force push; concurrent manual modifications cause a safe failure.
+            git push origin HEAD:refs/heads/master
+          fi
+          sha=$(git rev-parse HEAD)
+          tag="build-${sha}"
+          # Look up even drafts, and distinguish API failure from absence by
+          # using a successful paginated list rather than swallowing a 403.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s .)
+          state=$(jq -r --arg tag "$tag" '[.[][] | select(.tag_name==$tag)] | if length==0 then "absent" elif length==1 and .[0].draft then "draft" elif length==1 then "published" else error("duplicate tag") end' <<< "$releases")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            [[ $(git rev-parse "$tag^{commit}") == "$sha" ]]
+          elif [[ "$state" == published ]]; then
+            echo "::error::Published release tag is missing."
+            exit 1
+          fi
+          if [[ "$state" == published ]]; then
+            # A stale/partial published release deserves investigation, never
+            # silent success or destructive replacement.
+            count=$(jq --arg tag "$tag" '[.[][]|select(.tag_name==$tag)|.assets[]|select(.size>0)]|length' <<< "$releases")
+            [[ "$count" == 6 ]]
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "No unbuilt revision ($sha); already published." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "Build revision $sha (upstream $upstream)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            rg_asset: aarch64-apple-darwin
+            rg_dir: arm64-darwin
+            rg_sha: 3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4
+            ext: tar.gz
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            rg_asset: x86_64-apple-darwin
+            rg_dir: x64-darwin
+            rg_sha: af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1
+            ext: tar.gz
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            rg_asset: x86_64-unknown-linux-musl
+            rg_dir: x64-linux
+            rg_sha: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
+            ext: tar.gz
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            rg_asset: aarch64-unknown-linux-musl
+            rg_dir: arm64-linux
+            rg_sha: 800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915
+            ext: tar.gz
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            rg_asset: x86_64-pc-windows-msvc
+            rg_dir: x64-win32
+            rg_sha: 71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5
+            ext: zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+      - name: Build locked release (native runner)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup target add --toolchain stable "$TARGET"
+          rustc +stable --version
+          cargo +stable --version
+          cargo +stable build --locked --release --bin cometix --target "$TARGET"
+      - name: Package binary, license and pinned ripgrep
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          RG_ASSET: ${{ matrix.rg_asset }}
+          RG_DIR: ${{ matrix.rg_dir }}
+          RG_SHA: ${{ matrix.rg_sha }}
+          EXT: ${{ matrix.ext }}
+          SOURCE_SHA: ${{ needs.sync.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$SOURCE_SHA" ]]
+          stage="cometix-${SOURCE_SHA:0:12}-${TARGET}"
+          exe=cometix
+          rg=rg
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            exe=cometix.exe
+            rg=rg.exe
+          fi
+          mkdir -p "$stage/vendor/ripgrep/$RG_DIR" dist rg-extract
+          cp "target/$TARGET/release/$exe" "$stage/$exe"
+          cp LICENSE README.md "$stage/"
+          printf '%s\n' "$SOURCE_SHA" > "$stage/SOURCE-COMMIT"
+          rg_name="ripgrep-$RIPGREP_VERSION-$RG_ASSET.$EXT"
+          curl --fail --silent --show-error --location --retry 3 -o "$rg_name" \
+            "https://github.com/BurntSushi/ripgrep/releases/download/$RIPGREP_VERSION/$rg_name"
+          if command -v sha256sum >/dev/null; then
+            printf '%s  %s\n' "$RG_SHA" "$rg_name" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$RG_SHA" "$rg_name" | shasum -a 256 -c -
+          fi
+          if [[ "$EXT" == zip ]]; then
+            7z x -y -o"rg-extract" "$rg_name" > /dev/null
+          else
+            tar -xzf "$rg_name" -C rg-extract
+          fi
+          rg_bin=$(find rg-extract -type f -name "$rg" -print -quit)
+          test -n "$rg_bin"
+          cp "$rg_bin" "$stage/vendor/ripgrep/$RG_DIR/$rg"
+          # Preserve the notices shipped in the verified upstream archive.
+          notice_dir=$(dirname "$rg_bin")
+          test -f "$notice_dir/COPYING"
+          cp "$notice_dir/COPYING" "$stage/vendor/ripgrep/"
+          for notice in "$notice_dir"/LICENSE* "$notice_dir"/UNLICENSE*; do
+            if [[ -f "$notice" ]]; then cp "$notice" "$stage/vendor/ripgrep/"; fi
+          done
+          if [[ "$EXT" == zip ]]; then
+            7z a -tzip "dist/$stage.zip" "$stage" > /dev/null
+          else
+            chmod +x "$stage/$exe" "$stage/vendor/ripgrep/$RG_DIR/$rg"
+            tar -czf "dist/$stage.tar.gz" "$stage"
+          fi
+          echo "ARCHIVE=dist/$stage.$EXT" >> "$GITHUB_ENV"
+          echo "PACKAGE=$stage" >> "$GITHUB_ENV"
+      - name: Smoke test the extracted archive
+        shell: bash
+        env:
+          RG_DIR: ${{ matrix.rg_dir }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          mkdir unpacked
+          if [[ "$EXT" == zip ]]; then
+            7z x -y -o"unpacked" "$ARCHIVE" > /dev/null
+            exe=cometix.exe
+            rg=rg.exe
+          else
+            tar -xzf "$ARCHIVE" -C unpacked
+            exe=cometix
+            rg=rg
+          fi
+          root="unpacked/$PACKAGE"
+          test -f "$root/LICENSE"
+          "./$root/$exe" --version
+          "./$root/vendor/ripgrep/$RG_DIR/$rg" --version
+          printf 'cometix-smoke-test\n' > smoke.txt
+          "./$root/vendor/ripgrep/$RG_DIR/$rg" -F cometix-smoke-test smoke.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [sync, build]
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify complete matrix and publish atomically
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.sync.outputs.sha }}
+          TAG: ${{ needs.sync.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$TAG" == "build-$SOURCE_SHA" ]]
+          prefix="cometix-${SOURCE_SHA:0:12}"
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            test -s "dist/$prefix-$target.tar.gz"
+          done
+          test -s "dist/$prefix-x86_64-pc-windows-msvc.zip"
+          [[ $(find dist -maxdepth 1 -type f | wc -l | tr -d ' ') == 5 ]]
+          (cd dist && sha256sum ./*.tar.gz ./*.zip > SHA256SUMS.txt)
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s .)
+          state=$(jq -r --arg tag "$TAG" '[.[][]|select(.tag_name==$tag)] | if length==0 then "absent" elif length==1 and .[0].draft then "draft" elif length==1 then "published" else error("duplicate tag") end' <<< "$releases")
+          if [[ "$state" == published ]]; then
+            echo "Already published; existing assets are immutable to this workflow."
+            exit 0
+          fi
+          # A release is only made visible when all five archives plus the
+          # checksum manifest have been uploaded. Interrupted uploads remain draft.
+          if [[ "$state" == absent ]]; then
+            printf 'Unofficial rolling build of CometixCode.\n\nSource commit: %s\n\nSource: https://github.com/%s/tree/%s\n\nLinux GNU builds target Ubuntu 22.04 runners; macOS packages are not notarized. These snapshots are not official upstream releases. Each archive includes pinned ripgrep and license notices.\n' "$SOURCE_SHA" "$GITHUB_REPOSITORY" "$SOURCE_SHA" > notes.txt
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --draft \
+              --title "CometixCode snapshot ${SOURCE_SHA:0:12}" --notes-file notes.txt
+          fi
+          # Only a draft may be retried; never clobber a published release.
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish)
+          [[ $(jq -r .isDraft <<< "$draft") == true ]]
+          [[ $(jq -r .targetCommitish <<< "$draft") == "$SOURCE_SHA" ]]
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          uploaded=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[]|select(.size>0)|.name' | sort)
+          expected=$(find dist -maxdepth 1 -type f -printf '%f\n' | sort)
+          [[ "$uploaded" == "$expected" ]]
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets --jq '{url,isDraft,assets:[.assets[].name]}'
