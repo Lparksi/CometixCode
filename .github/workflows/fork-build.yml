@@ -107,13 +107,13 @@ jobs:
             rg_dir: x64-darwin
             rg_sha: af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1
             ext: tar.gz
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             rg_asset: x86_64-unknown-linux-musl
             rg_dir: x64-linux
             rg_sha: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
             ext: tar.gz
-          - runner: ubuntu-22.04-arm
+          - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             rg_asset: aarch64-unknown-linux-musl
             rg_dir: arm64-linux
@@ -136,6 +136,12 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          # ada-url requires C++20 support; Jammy GCC 11 failed on constexpr std::string.
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export CC=gcc-13 CXX=g++-13
+            "$CC" --version
+            "$CXX" --version
+          fi
           rustup update stable --no-self-update
           rustup target add --toolchain stable "$TARGET"
           rustc +stable --version
@@ -262,7 +268,7 @@ jobs:
           # A release is only made visible when all five archives plus the
           # checksum manifest have been uploaded. Interrupted uploads remain draft.
           if [[ "$state" == absent ]]; then
-            printf 'Unofficial rolling build of CometixCode.\n\nSource commit: %s\n\nSource: https://github.com/%s/tree/%s\n\nLinux GNU builds target Ubuntu 22.04 runners; macOS packages are not notarized. These snapshots are not official upstream releases. Each archive includes pinned ripgrep and license notices.\n' "$SOURCE_SHA" "$GITHUB_REPOSITORY" "$SOURCE_SHA" > notes.txt
+            printf 'Unofficial rolling build of CometixCode.\n\nSource commit: %s\n\nSource: https://github.com/%s/tree/%s\n\nLinux GNU builds target Ubuntu 24.04 runners (glibc-based, not a universal static binary); macOS packages are not notarized. These snapshots are not official upstream releases. Each archive includes pinned ripgrep and license notices.\n' "$SOURCE_SHA" "$GITHUB_REPOSITORY" "$SOURCE_SHA" > notes.txt
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --draft \
               --title "CometixCode snapshot ${SOURCE_SHA:0:12}" --notes-file notes.txt
           fi
